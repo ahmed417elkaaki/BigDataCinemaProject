@@ -73,27 +73,93 @@ def get_movie_id_from_label(label, movies):
     return int(movies.loc[movies["display_label"] == label, "movieId"].iloc[0])
 
 def recommend_from_vector(vector, item_factors, seen_ids, n=10):
-    available = item_factors[~item_factors["id"].isin(set(map(int, seen_ids)))].copy()
+    """Rank unseen movies by the ALS user-item dot product."""
+    seen = set(map(int, seen_ids))
+    available = item_factors[~item_factors["id"].isin(seen)].copy()
     if available.empty:
         return pd.DataFrame(columns=["title", "genres", "predicted_rating"])
+
     matrix = np.vstack(available["features"].to_numpy())
-    scores = matrix @ vector
-    available["predicted_rating"] = scores
-    result = available.nlargest(int(n), "predicted_rating")[["id", "predicted_rating"]]
-    result = result.merge(movies_df[["movieId", "title", "genres"]], left_on="id", right_on="movieId")
-    result["predicted_rating"] = result["predicted_rating"].clip(0.5, 5.0).round(2)
+    vector = np.asarray(vector, dtype=np.float64).reshape(-1)
+    if matrix.shape[1] != vector.shape[0]:
+        raise ValueError(
+            f"Factor dimension mismatch: items have {matrix.shape[1]} "
+            f"features but the user profile has {vector.shape[0]}."
+        )
+
+    # Rank using the unrounded ALS score. Clip only the displayed rating;
+    # clipping before sorting creates artificial ties at 5.00.
+    available["raw_prediction"] = matrix @ vector
+    result = available.nlargest(int(n), "raw_prediction")[
+        ["id", "raw_prediction"]
+    ]
+    result = result.merge(
+        movies_df[["movieId", "title", "genres"]],
+        left_on="id",
+        right_on="movieId",
+        how="inner",
+    )
+    result["predicted_rating"] = (
+        result["raw_prediction"].clip(0.5, 5.0).round(2)
+    )
     return result[["title", "genres", "predicted_rating"]].reset_index(drop=True)
 
-def infer_new_user_vector(user_ratings, item_factors, regularization=0.1):
-    factor_lookup = {int(row.id): row.features for row in item_factors.itertuples()}
-    usable = [(int(mid), float(rating)) for mid, rating in user_ratings.items() if int(mid) in factor_lookup]
-    if len(usable) < 3:
-        raise ValueError("Please rate at least 3 movies that exist in the trained model.")
+
+def infer_new_user_vector(
+    user_ratings, item_factors, regularization=0.10, max_iter=2000
+):
+    """
+    Estimate a new user's ALS latent vector with non-negative ridge regression.
+
+    The trained Spark ALS model was fitted with nonnegative=True, so the
+    inferred guest vector must obey the same constraint. The previous
+    unconstrained solve could produce negative factors and badly distort
+    recommendations. Spark ALS scales its user-factor regularizer by the
+    number of observations for that user, so the same scaling is applied here.
+    """
+    factor_lookup = {
+        int(row.id): np.asarray(row.features, dtype=np.float64)
+        for row in item_factors.itertuples()
+    }
+    usable = [
+        (int(mid), float(rating))
+        for mid, rating in user_ratings.items()
+        if int(mid) in factor_lookup
+        and np.isfinite(float(rating))
+        and 0.5 <= float(rating) <= 5.0
+    ]
+    if len(usable) < 5:
+        raise ValueError(
+            "Please rate at least 5 movies available in the trained model. "
+            "More ratings (around 10–15) will make the profile more reliable."
+        )
+
     X = np.vstack([factor_lookup[mid] for mid, _ in usable])
     y = np.asarray([rating for _, rating in usable], dtype=np.float64)
-    # Ridge-regularized least squares estimates the new user's latent ALS vector.
-    identity = np.eye(X.shape[1], dtype=np.float64)
-    return np.linalg.solve(X.T @ X + regularization * identity, X.T @ y)
+
+    # Non-negative least squares with L2 regularization, solved by
+    # multiplicative updates. This avoids adding SciPy as a dependency.
+    lam = float(regularization) * len(usable)
+    gram = X.T @ X + lam * np.eye(X.shape[1], dtype=np.float64)
+    rhs = X.T @ y
+    vector = np.maximum(np.mean(X, axis=0), 1e-8)
+
+    for _ in range(int(max_iter)):
+        denominator = gram @ vector + 1e-12
+        updated = vector * np.maximum(rhs, 0.0) / denominator
+        if np.linalg.norm(updated - vector) <= 1e-8 * (
+            1.0 + np.linalg.norm(vector)
+        ):
+            vector = updated
+            break
+        vector = updated
+
+    if not np.all(np.isfinite(vector)) or np.linalg.norm(vector) < 1e-10:
+        raise ValueError(
+            "The ratings did not produce a stable profile. "
+            "Try rating more movies with a wider range of preferences."
+        )
+    return vector
 
 try:
     movies_df, item_factors_df, user_factors_df, user_ratings_df = load_assets()
@@ -128,7 +194,7 @@ with existing_tab:
 
 with new_tab:
     st.subheader("Create a profile and rate movies")
-    st.write("Your ratings are saved locally in data/new_user_ratings.json. Rate at least three movies to get started; 5–10 ratings usually give a more useful profile.")
+    st.write("Your ratings are saved locally in data/new_user_ratings.json. Rate at least five movies to get started; 10–15 ratings usually give a more useful profile.")
     saved = read_new_ratings()
     user_names = list(saved["users"].keys())
     choice = st.radio("Profile", ["Create a new profile", "Use an existing new-user profile"], horizontal=True)
@@ -185,7 +251,7 @@ with new_tab:
             try:
                 vector = infer_new_user_vector(ratings_map, item_factors_df)
                 recommendations = recommend_from_vector(vector, item_factors_df, ratings_map.keys(), count_new)
-                st.success("Recommendations generated from your saved ratings.")
+                st.success("Recommendations generated from your saved ratings. Predicted ratings are estimates, not certainty or confidence scores.")
                 st.dataframe(recommendations, use_container_width=True, hide_index=True)
             except ValueError as exc:
                 st.warning(str(exc))
